@@ -49,6 +49,7 @@ uv run --frozen python run_orbbec_inference.py \
   --data-root /mnt/workspace/zyf/fisheye/data \
   --fhp-runs-root /mnt/workspace/zyf/fisheye/fisheye-handpose/runs \
   --device cuda:0 \
+  --start-pair 512 \
   --max-frames 30 \
   --output-dir outputs/h20-smoke-224902
 ```

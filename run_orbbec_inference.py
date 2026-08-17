@@ -417,7 +417,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "hands_predicted": hands_predicted,
         "inference_seconds": inference_seconds,
         "wall_seconds": elapsed_seconds,
-        "inference_fps": (processed_frames / inference_seconds if inference_seconds else 0.0),
+        "inference_fps": (frames_with_crops / inference_seconds if inference_seconds else 0.0),
         "landmark_names": list(LANDMARK_NAMES),
         "outputs": {
             "predictions": str(predictions_path),
