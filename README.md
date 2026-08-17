@@ -4,12 +4,70 @@
 This is the project page for the paper [UmeTrack: Unified multi-view end-to-end hand tracking for VR](https://research.facebook.com/publications/umetrack-unified-multi-view-end-to-end-hand-tracking-for-vr/). The *pre-trained inference model*, **sample code for running the inference model** and **the dataset** are all included in this project.
 
 ## Environment setup
+
+This fork uses [uv](https://docs.astral.sh/uv/) and a checked-in lockfile. Python is
+fixed to 3.10; Linux x86_64 installs the CUDA 12.1 build of PyTorch 2.5.1 from the
+official PyTorch index.
+
 ```bash
-conda create --name umetrack python=3.9.12
-conda activate umetrack
-pip install av numpy scipy opencv-python "git+https://github.com/facebookresearch/pytorch3d.git@stable" 
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+uv sync --frozen
+uv run --frozen pytest -q
 ```
+
+PyTorch3D is no longer required. Its only use in the original project, the SO(3)
+exponential map, is implemented with PyTorch directly.
+
+## Orbbec stereo inference
+
+`run_orbbec_inference.py` supports the supplied Orbbec session layout:
+
+- independent 1600x1300 left/right H.264 videos;
+- an integer `timestamp_us` CSV beside each video;
+- Orbbec KB4 intrinsics and reference-to-camera extrinsics in
+  `*_calibration_camera.yaml`.
+
+The runner pairs the two timestamp streams monotonically (5 ms threshold by
+default), decodes only the selected frames, converts them to grayscale, constructs
+the two fisheye camera models, and runs one UmeTrack model instance on the selected
+device.
+
+The released UmeTrack tracker is a crop-level pose regressor and does not contain a
+full-frame hand detector. The original evaluation scripts generate crops from ground
+truth poses. For unlabelled Orbbec videos this runner instead consumes a finalized
+`fisheye-handpose` FHP21 run as the crop initializer. FHP21 landmarks are transformed
+from rectified-left metres back to the original left-camera frame in millimetres and
+are used only to construct the virtual crop cameras; the final joint angles, wrist
+transform, and 21 landmarks are produced by the UmeTrack checkpoint.
+
+H20 smoke run (30 synchronized pairs):
+
+```bash
+cd /mnt/workspace/zyf/fisheye/UmeTrack-fisheye
+uv sync --frozen
+uv run --frozen python run_orbbec_inference.py \
+  --session Orbbec_Ego_AZEL764000H_19700102_224902 \
+  --data-root /mnt/workspace/zyf/fisheye/data \
+  --fhp-runs-root /mnt/workspace/zyf/fisheye/fisheye-handpose/runs \
+  --device cuda:0 \
+  --max-frames 30 \
+  --output-dir outputs/h20-smoke-224902
+```
+
+Remove `--max-frames 30` for the full session. The output folder contains:
+
+- `predictions.jsonl`: per-pair UmeTrack joint angles, wrist transforms, and 21
+  world-space landmarks;
+- `run_summary.json`: input provenance, checkpoint SHA-256, device, counts, and
+  timing;
+- `overlay.mp4`: left/right source views with reprojected UmeTrack landmarks.
+
+`--fhp-run /path/to/finalized/run` can select a crop source explicitly. Without it,
+the runner chooses the latest completed, produced run below
+`--fhp-runs-root/SESSION_ID`.
+
+Data does not need to be copied into Git or renamed. When `--data-root` is omitted,
+the runner checks `./data`, `../data`, then `../fisheye_data`, which covers the H20
+and local layouts described above.
 
 ## UmeTrack_data
 The data is stored in the submodule *UmeTrack_data*.
@@ -22,22 +80,22 @@ The data is stored in the submodule *UmeTrack_data*.
 ## Running the code
 Run evaluations using **known** skeletons on `raw_data`
 ```
-python run_eval_known_skeleton.py
+uv run --frozen python run_eval_known_skeleton.py
 ```
 
 Run evaluations using **unknown** skeletons on `raw_data`
 ```
-python run_eval_unknown_skeleton.py
+uv run --frozen python run_eval_unknown_skeleton.py
 ```
 
 Gather evaluation results for `raw_data`
 ```
-python load_eval.py
+uv run --frozen python load_eval.py
 ```
 
 Run evaluations using on `torch_data`
 ```
-python run_inference_torch_data.py
+uv run --frozen python run_inference_torch_data.py
 ```
 
 
@@ -111,4 +169,3 @@ Ours results are compared to [[Han et al. 2020]](https://research.facebook.com/p
 
 ## License
 UmeTrack is licensed under the Creative Commons Attribution-NonCommerial 4.0 International License, as found in the LICENSE file.
-

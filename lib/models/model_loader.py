@@ -4,7 +4,7 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Any, Dict, Tuple
+from typing import Tuple
 
 import torch
 from lib.data_utils import fs
@@ -82,7 +82,7 @@ def load_pretrained_model(model_path: str):
         regressor_u=regressor_u,
     )
     with fs.open(model_path, "rb") as fp:
-        model_state_dict = torch.load(fp)
+        model_state_dict = torch.load(fp, map_location="cpu", weights_only=True)
 
     umetrack_model.load_state_dict(model_state_dict)
     return umetrack_model

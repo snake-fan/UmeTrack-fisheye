@@ -49,6 +49,7 @@ class HandTrackerOpts:
     use_stored_pose_for_crop: bool = True
     hand_ratio_in_crop: float = 0.95
     min_required_vis_landmarks: int = 19
+    device: Optional[str] = None
 
 
 def _warp_image(
@@ -82,7 +83,13 @@ def _warp_image(
 
 class HandTracker:
     def __init__(self, model, opts: HandTrackerOpts) -> None:
-        self._device: str = "cuda" if torch.cuda.device_count() else "cpu"
+        self._device = opts.device or (
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        if self._device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError(
+                f"CUDA device '{self._device}' was requested, but CUDA is unavailable"
+            )
         logger.info(f"Using device: {self._device}")
 
         self._model = model

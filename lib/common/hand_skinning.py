@@ -4,14 +4,45 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import List, Optional
+from typing import List
 
-import numpy as np
 import torch
 
-from pytorch3d.transforms import so3_exp_map
-
 from .hand import DOF_PER_FINGER, NUM_DIGITS, NUM_JOINT_FRAMES, HandModel
+
+
+def _so3_exp_map(angle_axis: torch.Tensor) -> torch.Tensor:
+    """Convert axis-angle vectors to rotation matrices using only PyTorch.
+
+    UmeTrack previously imported :func:`pytorch3d.transforms.so3_exp_map` for
+    this one operation.  Building PyTorch3D just for Rodrigues' formula makes
+    installation unnecessarily fragile, especially on a remote CUDA host.
+    The matrix exponential of the skew-symmetric axis-angle matrix is the same
+    SO(3) exponential map and remains well behaved at zero rotation.
+    """
+
+    if angle_axis.shape[-1] != 3:
+        raise ValueError(
+            f"Expected axis-angle vectors with final dimension 3, got {angle_axis.shape}"
+        )
+
+    x, y, z = angle_axis.unbind(dim=-1)
+    zero = torch.zeros_like(x)
+    skew = torch.stack(
+        (
+            zero,
+            -z,
+            y,
+            z,
+            zero,
+            -x,
+            -y,
+            x,
+            zero,
+        ),
+        dim=-1,
+    ).reshape(*angle_axis.shape[:-1], 3, 3)
+    return torch.matrix_exp(skew)
 
 
 def _finger_fk(
@@ -43,7 +74,7 @@ def _joint_local_transform(
     local_transform = torch.eye(4, dtype=angle_axis.dtype, device=angle_axis.device)
     local_transform = local_transform.unsqueeze(dim=0).repeat(angle_axis.shape[0], 1, 1)
 
-    rot_mat = so3_exp_map(angle_axis)
+    rot_mat = _so3_exp_map(angle_axis)
     translation = rest_pose_flat - torch.matmul(
         rot_mat, rest_pose_flat.unsqueeze(dim=-1)
     ).squeeze(dim=-1)
