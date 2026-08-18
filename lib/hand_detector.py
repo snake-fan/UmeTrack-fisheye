@@ -35,7 +35,7 @@ class HandDetector(Protocol):
         *,
         view_index: int | None = None,
     ) -> tuple[HandDetection2D, ...]:
-        """Detect hands in one RGB frame at a strictly increasing timestamp."""
+        """Detect hands in one RGB frame at a nondecreasing source timestamp."""
 
     def close(self) -> None:
         """Release detector resources."""
@@ -342,9 +342,9 @@ class MediaPipeHandDetector:
         output_view = self.view_index if view_index is None else _integer(view_index, "view_index")
 
         current_us = _integer(timestamp_us, "timestamp_us")
-        if self._last_timestamp_us is not None and current_us <= self._last_timestamp_us:
+        if self._last_timestamp_us is not None and current_us < self._last_timestamp_us:
             raise ValueError(
-                "timestamp_us must be strictly increasing for MediaPipe VIDEO mode "
+                "timestamp_us must be nondecreasing "
                 f"(previous={self._last_timestamp_us}, current={current_us})"
             )
         timestamp_ms = current_us // 1_000

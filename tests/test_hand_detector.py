@@ -154,17 +154,20 @@ def test_detect_rejects_non_rgb_uint8_inputs(
         detector.detect(image, 1_000)
 
 
-def test_detect_requires_strictly_increasing_microsecond_timestamps(tmp_path: Path) -> None:
+def test_detect_allows_duplicate_source_timestamp_but_rejects_time_reversal(
+    tmp_path: Path,
+) -> None:
+    backend = _FakeBackend(_result())
     detector = MediaPipeHandDetector(
         _model_file(tmp_path),
-        backend=_FakeBackend(_result()),
+        backend=backend,
     )
     image = np.zeros((2, 3, 3), dtype=np.uint8)
     detector.detect(image, 10_000)
+    detector.detect(image, 10_000)
 
-    with pytest.raises(ValueError, match="strictly increasing"):
-        detector.detect(image, 10_000)
-    with pytest.raises(ValueError, match="strictly increasing"):
+    assert [timestamp_ms for _, timestamp_ms in backend.calls] == [10, 11]
+    with pytest.raises(ValueError, match="nondecreasing"):
         detector.detect(image, 9_999)
 
 
