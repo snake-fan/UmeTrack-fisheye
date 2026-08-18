@@ -1,9 +1,11 @@
-"""Run the pretrained UmeTrack model on synchronized Orbbec stereo video.
+"""Run UmeTrack end to end on synchronized Orbbec stereo video.
 
-UmeTrack is a crop-level pose regressor; the released model does not include a
-full-frame hand detector.  This runner consumes finalized FHP21 estimates only
-to initialize the per-view hand crops, then runs the UmeTrack checkpoint on the
-original synchronized video frames.
+The released UmeTrack checkpoint starts from localized hand crops.  The default
+workflow supplies that missing acquisition stage directly from the source video:
+MediaPipe detects 2D hands, calibrated fisheye rays are associated and
+triangulated, and the resulting virtual cameras feed UmeTrack.  Between detector
+refreshes, the last UmeTrack pose drives the next crop.  Finalized FHP21 crops are
+still available as an explicitly selected compatibility source.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import sys
 import time
 from collections.abc import Iterable
@@ -25,8 +28,10 @@ import torch
 
 from lib.common.hand import HandModel
 from lib.fhp21_crops import FHP21CropProvider, resolve_fhp21_jsonl
+from lib.hand_detector import MediaPipeHandDetector
 from lib.models.model_loader import load_pretrained_model
 from lib.orbbec_data import OrbbecDataError, OrbbecSession
+from lib.stereo_hand_geometry import associate_stereo_detections, build_crop_cameras
 from lib.tracker.perspective_crop import landmarks_from_hand_pose
 from lib.tracker.tracker import HandTracker, HandTrackerOpts, InputFrame, ViewData
 
@@ -261,6 +266,21 @@ class _OverlayWriter:
         self._writer.release()
 
 
+def _geometry_match_record(match: Any) -> dict[str, Any]:
+    diagnostics = match.diagnostics
+    return {
+        "hand_index": int(match.hand_idx),
+        "source": f"{match.source}_detector",
+        "p_left": float(match.p_left),
+        "views": [int(item.view_index) for item in match.candidates],
+        "shared_keypoints": int(diagnostics.shared_keypoints),
+        "triangulated_keypoints": int(diagnostics.triangulated_keypoints),
+        "median_epipolar_error_px": diagnostics.median_epipolar_error_px,
+        "median_ray_gap_mm": diagnostics.median_ray_gap_mm,
+        "association_cost": float(diagnostics.association_cost),
+    }
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     started_at = _utc_now()
     start_time = time.perf_counter()
@@ -269,29 +289,50 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     LOGGER.info("Loading Orbbec session: %s", session_path)
     session = OrbbecSession.from_directory(session_path, max_delta_us=args.max_skew_us)
 
-    fhp_run = (
-        Path(args.fhp_run).expanduser().resolve()
-        if args.fhp_run
-        else _completed_fhp_run(Path(args.fhp_runs_root), session.files.name)
-    )
-    LOGGER.info("Using FHP21 crop source: %s", fhp_run)
-    source_cameras = (session.left_camera, session.right_camera)
-    crop_provider = FHP21CropProvider.from_run(
-        fhp_run,
-        source_cameras,
-        fhp21_jsonl=args.fhp21_jsonl,
-        focal_multiplier=args.crop_focal_multiplier,
-        max_timestamp_delta_us=args.crop_timestamp_tolerance_us,
-    )
-    if not crop_provider:
-        raise RuntimeError(f"FHP21 run contains no usable crop records: {fhp_run}")
-
     model_path = Path(args.model_path).expanduser().resolve()
     hand_model_path = Path(args.hand_model_path).expanduser().resolve()
     LOGGER.info("Loading UmeTrack checkpoint on CPU: %s", model_path)
     model = load_pretrained_model(str(model_path)).eval()
-    tracker = HandTracker(model, HandTrackerOpts(device=args.device))
+    tracker = HandTracker(
+        model,
+        HandTrackerOpts(
+            device=args.device,
+            hand_ratio_in_crop=args.crop_focal_multiplier,
+        ),
+    )
     hand_model = _load_hand_model(hand_model_path)
+    model_input_size = tuple(int(value) for value in model.getInputImageSizes())
+    source_cameras = [session.left_camera, session.right_camera]
+
+    fhp_run: Path | None = None
+    crop_provider: FHP21CropProvider | None = None
+    detector_model_path: Path | None = None
+    if args.crop_source == "fhp21":
+        fhp_run = (
+            Path(args.fhp_run).expanduser().resolve()
+            if args.fhp_run
+            else _completed_fhp_run(Path(args.fhp_runs_root), session.files.name)
+        )
+        LOGGER.info("Using optional FHP21 crop source: %s", fhp_run)
+        crop_provider = FHP21CropProvider.from_run(
+            fhp_run,
+            source_cameras,
+            fhp21_jsonl=args.fhp21_jsonl,
+            focal_multiplier=args.crop_focal_multiplier,
+            max_timestamp_delta_us=args.crop_timestamp_tolerance_us,
+        )
+        if not crop_provider:
+            raise RuntimeError(f"FHP21 run contains no usable crop records: {fhp_run}")
+    else:
+        detector_model_path = Path(args.detector_model_path).expanduser().resolve()
+        if not detector_model_path.is_file():
+            raise FileNotFoundError(
+                f"MediaPipe detector model does not exist: {detector_model_path}"
+            )
+        LOGGER.info(
+            "Using standalone MediaPipe + calibrated stereo acquisition: %s",
+            detector_model_path,
+        )
 
     pair_count = len(session.pairs)
     stop = (
@@ -321,15 +362,164 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     frames_with_crops = 0
     hands_predicted = 0
     inference_seconds = 0.0
+    detector_seconds = 0.0
+    detector_frames = 0
+    detector_observations = [0, 0]
+    stereo_detection_matches = 0
+    mono_detection_matches = 0
+    detection_crop_hands = 0
+    pose_recovery_hands = 0
+    pose_recovery_failures = 0
+    reacquisitions = 0
+    geometry_rejections = 0
+    detectors: list[MediaPipeHandDetector] = []
+    last_poses: dict[int, Any] = {}
+    frames_since_detection: dict[int, int] = {}
+    previously_acquired: set[int] = set()
+    force_detector_next_frame = False
     try:
+        if args.crop_source == "detector":
+            assert detector_model_path is not None
+            for view_index in range(2):
+                detectors.append(
+                    MediaPipeHandDetector(
+                        detector_model_path,
+                        view_index=view_index,
+                        num_hands=args.detector_num_hands,
+                        min_hand_detection_confidence=args.detector_min_detection_confidence,
+                        min_hand_presence_confidence=args.detector_min_presence_confidence,
+                        min_tracking_confidence=args.detector_min_tracking_confidence,
+                        swap_handedness=args.swap_detector_handedness,
+                    )
+                )
+
+        pixel_format = "rgb24" if args.crop_source == "detector" else "gray"
         with predictions_path.open("x", encoding="utf-8") as output:
-            for stereo in session.iter_stereo_frames(pair_indices):
+            for stereo in session.iter_stereo_frames(pair_indices, pixel_format=pixel_format):
                 processed_frames += 1
                 pair = stereo.pair
                 timestamp_us = int(pair.timestamp_us)
-                crops = crop_provider.cameras_at(timestamp_us)
+                if pixel_format == "rgb24":
+                    left_gray = cv2.cvtColor(stereo.left, cv2.COLOR_RGB2GRAY)
+                    right_gray = cv2.cvtColor(stereo.right, cv2.COLOR_RGB2GRAY)
+                else:
+                    left_gray = stereo.left
+                    right_gray = stereo.right
+
+                crop_sources: dict[int, str] = {}
+                acquisition_record: dict[str, Any] = {
+                    "source": args.crop_source,
+                    "detector_ran": False,
+                }
+                if args.crop_source == "fhp21":
+                    assert crop_provider is not None
+                    crops = crop_provider.cameras_at(timestamp_us)
+                    crop_sources = {int(hand_idx): "fhp21" for hand_idx in crops}
+                else:
+                    for hand_idx in tuple(frames_since_detection):
+                        frames_since_detection[hand_idx] += 1
+                        if frames_since_detection[hand_idx] > args.max_pose_age_frames:
+                            last_poses.pop(hand_idx, None)
+
+                    live_pose_exists = any(
+                        hand_idx in last_poses
+                        and frames_since_detection.get(hand_idx, args.max_pose_age_frames + 1)
+                        <= args.max_pose_age_frames
+                        for hand_idx in last_poses
+                    )
+                    frame_offset = processed_frames - 1
+                    run_detector = (
+                        frame_offset % args.detector_interval == 0
+                        or not live_pose_exists
+                        or force_detector_next_frame
+                    )
+                    detection_crops: dict[int, dict[int, Any]] = {}
+                    matches = []
+                    if run_detector:
+                        force_detector_next_frame = False
+                        detector_start = time.perf_counter()
+                        left_detections = detectors[0].detect(
+                            stereo.left,
+                            int(pair.left_timestamp_us),
+                        )
+                        right_detections = detectors[1].detect(
+                            stereo.right,
+                            int(pair.right_timestamp_us),
+                        )
+                        detector_seconds += time.perf_counter() - detector_start
+                        detector_frames += 1
+                        detector_observations[0] += len(left_detections)
+                        detector_observations[1] += len(right_detections)
+                        matches = associate_stereo_detections(
+                            left_detections,
+                            right_detections,
+                            source_cameras,
+                            keypoint_score_threshold=args.detector_keypoint_threshold,
+                            max_median_epipolar_error_px=args.max_epipolar_error_px,
+                        )
+                        detection_crops = build_crop_cameras(
+                            matches,
+                            source_cameras,
+                            input_size=model_input_size,
+                            focal_multiplier=args.crop_focal_multiplier,
+                            keypoint_score_threshold=args.detector_keypoint_threshold,
+                        )
+                        match_by_hand = {int(match.hand_idx): match for match in matches}
+                        stereo_detection_matches += sum(
+                            match.source == "stereo" for match in matches
+                        )
+                        mono_detection_matches += sum(match.source == "mono" for match in matches)
+                        geometry_rejections += max(0, len(matches) - len(detection_crops))
+                        detection_crop_hands += len(detection_crops)
+                        for hand_idx in detection_crops:
+                            if hand_idx in previously_acquired and hand_idx not in last_poses:
+                                reacquisitions += 1
+                            previously_acquired.add(hand_idx)
+                            frames_since_detection[hand_idx] = 0
+                            crop_sources[hand_idx] = f"{match_by_hand[hand_idx].source}_detector"
+                        acquisition_record.update(
+                            {
+                                "detector_ran": True,
+                                "left_detection_count": len(left_detections),
+                                "right_detection_count": len(right_detections),
+                                "matches": [_geometry_match_record(match) for match in matches],
+                            }
+                        )
+
+                    crops = dict(detection_crops)
+                    recoverable_poses = {
+                        hand_idx: pose
+                        for hand_idx, pose in last_poses.items()
+                        if hand_idx not in crops
+                        and frames_since_detection.get(
+                            hand_idx,
+                            args.max_pose_age_frames + 1,
+                        )
+                        <= args.max_pose_age_frames
+                    }
+                    recovered_crops = tracker.gen_crop_cameras(
+                        source_cameras,
+                        [0.0, 0.0],
+                        hand_model,
+                        recoverable_poses,
+                        min_num_crops=1,
+                    )
+                    for hand_idx, per_view_crops in recovered_crops.items():
+                        crops[hand_idx] = per_view_crops
+                        crop_sources[hand_idx] = "umetrack_pose"
+                    failed_recoveries = recoverable_poses.keys() - recovered_crops.keys()
+                    if failed_recoveries:
+                        pose_recovery_failures += len(failed_recoveries)
+                        force_detector_next_frame = True
+                        for hand_idx in failed_recoveries:
+                            last_poses.pop(hand_idx, None)
+                    pose_recovery_hands += len(recovered_crops)
+
+                acquisition_record["crop_sources"] = {
+                    str(hand_idx): source for hand_idx, source in sorted(crop_sources.items())
+                }
                 frame_record: dict[str, Any] = {
-                    "schema_version": "umetrack-orbbec-prediction/v1",
+                    "schema_version": "umetrack-orbbec-prediction/v2",
                     "session_id": session.files.name,
                     "pair_index": args.start_pair + processed_frames - 1,
                     "left_frame_index": pair.left_index,
@@ -341,6 +531,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "coordinate_frame": "orbbec_cam_0",
                     "length_unit": "mm",
                     "landmark_schema": "umetrack21/v1",
+                    "acquisition": acquisition_record,
                     "hands": [],
                 }
                 overlay_points: dict[int, np.ndarray] = {}
@@ -351,8 +542,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     frames_with_crops += 1
                     input_frame = InputFrame(
                         views=[
-                            ViewData(stereo.left, session.left_camera, 0.0),
-                            ViewData(stereo.right, session.right_camera, 0.0),
+                            ViewData(left_gray, session.left_camera, 0.0),
+                            ViewData(right_gray, session.right_camera, 0.0),
                         ]
                     )
                     inference_start = time.perf_counter()
@@ -366,11 +557,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                 "hand_index": int(hand_idx),
                                 "handedness": "left" if hand_idx == 0 else "right",
                                 "num_views": int(result.num_views[hand_idx]),
+                                "crop_source": crop_sources.get(int(hand_idx), "unknown"),
                                 "joint_angles_rad": hand_pose.joint_angles.tolist(),
                                 "wrist_transform_mm": hand_pose.wrist_xform.tolist(),
                                 "landmarks_xyz_mm": landmarks.tolist(),
                             }
                         )
+                        if args.crop_source == "detector":
+                            last_poses[int(hand_idx)] = hand_pose
                     hands_predicted += len(frame_record["hands"])
                     frame_record["output_status"] = (
                         "PRODUCED" if frame_record["hands"] else "NO_PREDICTION"
@@ -378,8 +572,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 _json_line(output, frame_record)
                 if overlay is not None:
                     overlay.write(
-                        stereo.left,
-                        stereo.right,
+                        left_gray,
+                        right_gray,
                         overlay_points,
                         source_cameras,
                         f"pair {frame_record['pair_index']} | {frame_record['output_status']}",
@@ -394,17 +588,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if overlay is not None:
             overlay.close()
+        for detector in detectors:
+            detector.close()
 
     elapsed_seconds = time.perf_counter() - start_time
     summary: dict[str, Any] = {
-        "schema_version": "umetrack-orbbec-run/v1",
+        "schema_version": "umetrack-orbbec-run/v2",
         "status": "COMPLETED" if hands_predicted else "NO_PREDICTIONS",
         "started_at_utc": started_at,
         "finished_at_utc": _utc_now(),
         "session_id": session.files.name,
         "session_path": str(session.files.directory),
-        "fhp_run": str(fhp_run),
-        "fhp21_jsonl": str(resolve_fhp21_jsonl(fhp_run, args.fhp21_jsonl)),
+        "crop_source": args.crop_source,
         "model_path": str(model_path),
         "model_sha256": _sha256(model_path),
         "hand_model_path": str(hand_model_path),
@@ -418,12 +613,51 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "inference_seconds": inference_seconds,
         "wall_seconds": elapsed_seconds,
         "inference_fps": (frames_with_crops / inference_seconds if inference_seconds else 0.0),
+        "pipeline_fps": (processed_frames / elapsed_seconds if elapsed_seconds else 0.0),
         "landmark_names": list(LANDMARK_NAMES),
         "outputs": {
             "predictions": str(predictions_path),
             "overlay": None if args.no_overlay else str(overlay_path),
         },
     }
+    if args.crop_source == "fhp21":
+        assert fhp_run is not None
+        fhp21_jsonl = str(resolve_fhp21_jsonl(fhp_run, args.fhp21_jsonl))
+        # Keep the v1 top-level provenance fields while v2 groups the same
+        # information under ``fhp21``.
+        summary["fhp_run"] = str(fhp_run)
+        summary["fhp21_jsonl"] = fhp21_jsonl
+        summary["fhp21"] = {
+            "run": str(fhp_run),
+            "jsonl": fhp21_jsonl,
+            "timestamp_tolerance_us": args.crop_timestamp_tolerance_us,
+        }
+    else:
+        assert detector_model_path is not None
+        summary["detector"] = {
+            "backend": "mediapipe_hand_landmarker",
+            "model_path": str(detector_model_path),
+            "model_sha256": _sha256(detector_model_path),
+            "interval_frames": args.detector_interval,
+            "max_pose_age_frames": args.max_pose_age_frames,
+            "swap_handedness": args.swap_detector_handedness,
+            "min_detection_confidence": args.detector_min_detection_confidence,
+            "min_presence_confidence": args.detector_min_presence_confidence,
+            "min_tracking_confidence": args.detector_min_tracking_confidence,
+            "keypoint_threshold": args.detector_keypoint_threshold,
+            "max_epipolar_error_px": args.max_epipolar_error_px,
+            "frames_run": detector_frames,
+            "observations_by_view": detector_observations,
+            "stereo_matches": stereo_detection_matches,
+            "mono_matches": mono_detection_matches,
+            "detection_crop_hands": detection_crop_hands,
+            "pose_recovery_hands": pose_recovery_hands,
+            "pose_recovery_failures": pose_recovery_failures,
+            "reacquisitions": reacquisitions,
+            "geometry_rejections": geometry_rejections,
+            "seconds": detector_seconds,
+            "stereo_frame_fps": (detector_frames / detector_seconds if detector_seconds else 0.0),
+        }
     summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     LOGGER.info(
         "Completed: %d frames, %d hands, %.2f model FPS; outputs at %s",
@@ -433,9 +667,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         output_dir,
     )
     if not hands_predicted:
-        raise RuntimeError(
-            "No UmeTrack predictions were produced; inspect crop timestamps and FHP21 output"
-        )
+        raise RuntimeError("No UmeTrack predictions were produced; inspect acquisition diagnostics")
     return summary
 
 
@@ -447,7 +679,34 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-root", default=str(_default_data_root()), help="Root containing sessions"
     )
-    parser.add_argument("--fhp-run", help="Finalized fisheye-handpose run directory or trace.jsonl")
+    parser.add_argument(
+        "--crop-source",
+        choices=("detector", "fhp21"),
+        default="detector",
+        help="Standalone video detector (default) or optional finalized FHP21 crops",
+    )
+    parser.add_argument(
+        "--detector-model-path",
+        default=str(REPO_ROOT / "pretrained_models" / "hand_landmarker.task"),
+        help="MediaPipe Hand Landmarker task bundle used by --crop-source detector",
+    )
+    parser.add_argument("--detector-interval", type=int, default=5)
+    parser.add_argument("--detector-num-hands", type=int, default=2)
+    parser.add_argument("--max-pose-age-frames", type=int, default=8)
+    parser.add_argument("--detector-min-detection-confidence", type=float, default=0.25)
+    parser.add_argument("--detector-min-presence-confidence", type=float, default=0.25)
+    parser.add_argument("--detector-min-tracking-confidence", type=float, default=0.25)
+    parser.add_argument("--detector-keypoint-threshold", type=float, default=0.25)
+    parser.add_argument("--max-epipolar-error-px", type=float, default=25.0)
+    parser.add_argument(
+        "--swap-detector-handedness",
+        action="store_true",
+        help="Swap MediaPipe anatomical Left/Right labels for mirrored inputs",
+    )
+    parser.add_argument(
+        "--fhp-run",
+        help="Finalized fisheye-handpose run directory used only by --crop-source fhp21",
+    )
     parser.add_argument(
         "--fhp-runs-root",
         default=str(_default_fhp_runs_root()),
@@ -471,7 +730,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-skew-us", type=int, default=5_000)
     parser.add_argument("--crop-timestamp-tolerance-us", type=int, default=5_000)
-    parser.add_argument("--crop-focal-multiplier", type=float, default=0.95)
+    parser.add_argument(
+        "--crop-focal-multiplier",
+        type=float,
+        default=None,
+        help="Crop margin scale (default: 0.9 for detector, 0.95 for FHP21)",
+    )
     parser.add_argument("--start-pair", type=int, default=0)
     parser.add_argument("--max-frames", type=int, default=0, help="0 processes all paired frames")
     parser.add_argument(
@@ -492,16 +756,37 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.crop_source == "detector" and (args.fhp_run or args.fhp21_jsonl):
+        LOGGER.warning("Explicit FHP21 input selects --crop-source fhp21 for compatibility")
+        args.crop_source = "fhp21"
+    if args.crop_focal_multiplier is None:
+        args.crop_focal_multiplier = 0.9 if args.crop_source == "detector" else 0.95
     if args.start_pair < 0:
         parser.error("--start-pair must be non-negative")
     if args.max_frames < 0:
         parser.error("--max-frames must be non-negative")
     if args.log_every <= 0:
         parser.error("--log-every must be positive")
+    if args.detector_interval <= 0:
+        parser.error("--detector-interval must be positive")
+    if args.detector_num_hands <= 0:
+        parser.error("--detector-num-hands must be positive")
+    if args.max_pose_age_frames < 0:
+        parser.error("--max-pose-age-frames must be non-negative")
     if args.max_skew_us < 0 or args.crop_timestamp_tolerance_us < 0:
         parser.error("timestamp tolerances must be non-negative")
     if not 0.0 < args.crop_focal_multiplier <= 1.0:
         parser.error("--crop-focal-multiplier must be in (0, 1]")
+    confidence_values = (
+        args.detector_min_detection_confidence,
+        args.detector_min_presence_confidence,
+        args.detector_min_tracking_confidence,
+        args.detector_keypoint_threshold,
+    )
+    if any(not 0.0 <= value <= 1.0 for value in confidence_values):
+        parser.error("detector confidence thresholds must be in [0, 1]")
+    if not math.isfinite(args.max_epipolar_error_px) or args.max_epipolar_error_px <= 0.0:
+        parser.error("--max-epipolar-error-px must be finite and positive")
     try:
         run(args)
     except (OSError, ValueError, RuntimeError) as exc:

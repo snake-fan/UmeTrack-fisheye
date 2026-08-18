@@ -232,8 +232,16 @@ class _FakeFrame:
         self.value = value
 
     def to_ndarray(self, format: str) -> np.ndarray:
-        assert format == "gray"
-        return np.full((2, 3), self.value, dtype=np.uint8)
+        if format == "gray":
+            return np.full((2, 3), self.value, dtype=np.uint8)
+        if format == "rgb24":
+            # Return a strided view to exercise the contiguous-array contract.
+            storage = np.empty((2, 6, 3), dtype=np.uint8)
+            storage[..., 0] = self.value
+            storage[..., 1] = self.value + 1
+            storage[..., 2] = self.value + 2
+            return storage[:, ::2, :]
+        raise AssertionError(f"unexpected pixel format: {format}")
 
 
 class _FakeContainer:
@@ -296,6 +304,43 @@ def test_decode_selected_frames_reports_truncated_video_and_closes_it(
     assert containers[0].closed
 
 
+def test_decode_selected_frames_returns_contiguous_rgb24(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "rgb.mp4"
+    video.touch()
+    containers, decoded = _install_fake_av(monkeypatch, {video.name: [4, 7, 9]})
+
+    frames = list(decode_selected_frames(video, [1], pixel_format="rgb24"))
+
+    assert len(frames) == 1
+    assert frames[0].shape == (2, 3, 3)
+    assert frames[0].dtype == np.uint8
+    assert frames[0].flags.c_contiguous
+    np.testing.assert_array_equal(frames[0][0, 0], np.asarray([7, 8, 9]))
+    assert decoded == [4, 7]
+    assert containers[0].closed
+
+
+@pytest.mark.parametrize("pixel_format", ["RGB24", "bgr24", "", "gray "])
+def test_decode_selected_frames_rejects_unsupported_pixel_format(
+    tmp_path: Path, pixel_format: str
+) -> None:
+    video = tmp_path / "left.mp4"
+    video.touch()
+
+    with pytest.raises(ValueError, match="Unsupported pixel_format"):
+        list(decode_selected_frames(video, [], pixel_format=pixel_format))
+
+
+def test_decode_selected_frames_rejects_non_string_pixel_format(tmp_path: Path) -> None:
+    video = tmp_path / "left.mp4"
+    video.touch()
+
+    with pytest.raises(TypeError, match="pixel_format must be a string"):
+        list(decode_selected_frames(video, [], pixel_format=1))  # type: ignore[arg-type]
+
+
 def test_iter_stereo_frames_decodes_both_streams_with_pair_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -324,6 +369,37 @@ def test_iter_stereo_frames_decodes_both_streams_with_pair_metadata(
     assert all(container.closed for container in containers)
 
 
+def test_iter_stereo_frames_forwards_rgb24_to_both_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left_video = tmp_path / "left.mp4"
+    right_video = tmp_path / "right.mp4"
+    left_video.touch()
+    right_video.touch()
+    containers, _ = _install_fake_av(
+        monkeypatch,
+        {left_video.name: [10, 11], right_video.name: [20, 21]},
+    )
+    pair = TimestampPair(1, 0, np.int64(100), np.int64(101), 1)
+
+    frames = list(
+        iter_stereo_frames(
+            left_video,
+            right_video,
+            (pair,),
+            pixel_format="rgb24",
+        )
+    )
+
+    assert frames[0].left.shape == (2, 3, 3)
+    assert frames[0].right.shape == (2, 3, 3)
+    np.testing.assert_array_equal(frames[0].left[0, 0], np.asarray([11, 12, 13]))
+    np.testing.assert_array_equal(frames[0].right[0, 0], np.asarray([20, 21, 22]))
+    assert frames[0].left.flags.c_contiguous
+    assert frames[0].right.flags.c_contiguous
+    assert all(container.closed for container in containers)
+
+
 def test_orbbec_session_builds_pairs_and_supports_pair_subset(tmp_path: Path) -> None:
     session_path = tmp_path / "session"
     _make_session_files(session_path)
@@ -336,6 +412,44 @@ def test_orbbec_session_builds_pairs_and_supports_pair_subset(tmp_path: Path) ->
     assert session.right_timestamps_us.dtype == np.int64
     assert session.left_camera is session.camera_models.left
     assert session.right_camera is session.camera_models.right
+
+
+def test_orbbec_session_iter_stereo_frames_forwards_pixel_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_path = tmp_path / "session"
+    _make_session_files(session_path)
+    session = OrbbecSession.from_directory(session_path)
+    values_by_path = {
+        session.files.left_video_path.name: [10, 11, 12],
+        session.files.right_video_path.name: [20, 21, 22],
+    }
+    _install_fake_av(monkeypatch, values_by_path)
+
+    frames = list(session.iter_stereo_frames([1], pixel_format="rgb24"))
+
+    assert len(frames) == 1
+    assert frames[0].pair == session.pairs[1]
+    assert frames[0].left.shape == (2, 3, 3)
+    assert frames[0].right.shape == (2, 3, 3)
+
+
+def test_iter_stereo_frames_apis_reject_invalid_pixel_format(tmp_path: Path) -> None:
+    session_path = tmp_path / "session"
+    _make_session_files(session_path)
+    session = OrbbecSession.from_directory(session_path)
+
+    with pytest.raises(ValueError, match="Unsupported pixel_format"):
+        list(
+            iter_stereo_frames(
+                session.files.left_videos,
+                session.files.right_videos,
+                (),
+                pixel_format="rgba",
+            )
+        )
+    with pytest.raises(ValueError, match="Unsupported pixel_format"):
+        session.iter_stereo_frames(pixel_format="rgba")
 
 
 def test_orbbec_session_reports_empty_timestamp_sidecar(tmp_path: Path) -> None:

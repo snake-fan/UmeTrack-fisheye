@@ -27,17 +27,25 @@ exponential map, is implemented with PyTorch directly.
   `*_calibration_camera.yaml`.
 
 The runner pairs the two timestamp streams monotonically (5 ms threshold by
-default), decodes only the selected frames, converts them to grayscale, constructs
-the two fisheye camera models, and runs one UmeTrack model instance on the selected
-device.
+default), decodes only the selected frames, constructs the calibrated fisheye
+cameras, and runs one UmeTrack model instance on the selected device. Its default
+workflow is self-contained and needs no pose labels or output from another pipeline:
 
-The released UmeTrack tracker is a crop-level pose regressor and does not contain a
-full-frame hand detector. The original evaluation scripts generate crops from ground
-truth poses. For unlabelled Orbbec videos this runner instead consumes a finalized
-`fisheye-handpose` FHP21 run as the crop initializer. FHP21 landmarks are transformed
-from rectified-left metres back to the original left-camera frame in millimetres and
-are used only to construct the virtual crop cameras; the final joint angles, wrist
-transform, and 21 landmarks are produced by the UmeTrack checkpoint.
+1. MediaPipe Hand Landmarker finds up to two hands and 21 image landmarks in each
+   original RGB view.
+2. The Orbbec KB fisheye distortion is numerically inverted. Candidate hands are
+   associated in world-ray geometry and corresponding landmarks are triangulated.
+3. The reconstructed hand envelope creates the 96x96 perspective crop cameras
+   required by the released UmeTrack checkpoint. A one-view detection remains a
+   valid one-view crop rather than fabricating the missing view.
+4. UmeTrack runs on the H20, fuses the available views, uses its recurrent temporal
+   state, and regresses the final wrist pose and articulated hand pose. Its previous
+   pose drives crops between periodic detector refreshes.
+
+This distinction matters: UmeTrack itself is much more than a temporal regressor,
+but the released model begins at an already-localized hand crop rather than detecting
+a hand in a full 1600x1300 frame. This fork supplies that missing acquisition stage
+so the project now exposes a complete fisheye-video-to-21-points workflow.
 
 H20 smoke run (30 synchronized pairs):
 
@@ -47,11 +55,10 @@ uv sync --frozen
 uv run --frozen python run_orbbec_inference.py \
   --session Orbbec_Ego_AZEL764000H_19700102_224902 \
   --data-root /mnt/workspace/zyf/fisheye/data \
-  --fhp-runs-root /mnt/workspace/zyf/fisheye/fisheye-handpose/runs \
   --device cuda:0 \
   --start-pair 512 \
   --max-frames 30 \
-  --output-dir outputs/h20-smoke-224902
+  --output-dir outputs/h20-standalone-smoke-224902
 ```
 
 Remove `--max-frames 30` for the full session. The output folder contains:
@@ -62,9 +69,27 @@ Remove `--max-frames 30` for the full session. The output folder contains:
   timing;
 - `overlay.mp4`: left/right source views with reprojected UmeTrack landmarks.
 
-`--fhp-run /path/to/finalized/run` can select a crop source explicitly. Without it,
-the runner chooses the latest completed, produced run below
-`--fhp-runs-root/SESSION_ID`.
+The detector runs every five frames by default; intervening crops come from the last
+UmeTrack pose. `--detector-interval`, `--max-pose-age-frames`, detector confidence
+thresholds, crop margin, and the epipolar gate are configurable. Raw Orbbec images
+in this dataset use the detector's direct anatomical handedness convention; use
+`--swap-detector-handedness` only for mirrored input video.
+
+For reproducibility with older experiments, finalized FHP21 crops remain available
+as an optional compatibility path:
+
+```bash
+uv run --frozen python run_orbbec_inference.py \
+  --session Orbbec_Ego_AZEL764000H_19700102_224902 \
+  --data-root /mnt/workspace/zyf/fisheye/data \
+  --crop-source fhp21 \
+  --fhp-runs-root /mnt/workspace/zyf/fisheye/fisheye-handpose/runs \
+  --device cuda:0 \
+  --output-dir outputs/h20-fhp21-compat-224902
+```
+
+The bundled MediaPipe acquisition model and its exact hash/source are documented in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 Data does not need to be copied into Git or renamed. When `--data-root` is omitted,
 the runner checks `./data`, `../data`, then `../fisheye_data`, which covers the H20

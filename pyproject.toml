@@ -6,9 +6,10 @@ readme = "README.md"
 requires-python = ">=3.10,<3.11"
 dependencies = [
     "av>=12",
+    "mediapipe==0.10.35",
     "msgpack>=1.0",
     "numpy>=1.24,<2",
-    "opencv-python-headless>=4.8",
+    "opencv-contrib-python==4.11.0.86",
     "pyyaml>=6.0",
     "scipy>=1.10",
     "torch==2.5.1",

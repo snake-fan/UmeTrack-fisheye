@@ -17,13 +17,15 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
 from lib.common.camera import Fisheye62CameraModel
 
 DEFAULT_MAX_PAIR_DELTA_US = 5_000
+PixelFormat = Literal["gray", "rgb24"]
+_SUPPORTED_PIXEL_FORMATS = ("gray", "rgb24")
 
 
 class OrbbecDataError(RuntimeError):
@@ -102,7 +104,8 @@ class StereoCameraModels(NamedTuple):
 class StereoFrame(NamedTuple):
     """One decoded synchronized stereo item.
 
-    ``left`` and ``right`` are two-dimensional uint8 grayscale arrays.
+    ``left`` and ``right`` are contiguous uint8 arrays.  Their shape is HxW
+    for ``gray`` decoding and HxWx3 for ``rgb24`` decoding.
     """
 
     pair: TimestampPair
@@ -676,16 +679,28 @@ def _selected_indices(frame_indices: Iterable[int]) -> tuple[int, ...]:
     return tuple(indices)
 
 
+def _validate_pixel_format(pixel_format: str) -> PixelFormat:
+    if not isinstance(pixel_format, str):
+        raise TypeError(f"pixel_format must be a string, got {type(pixel_format).__name__}")
+    if pixel_format not in _SUPPORTED_PIXEL_FORMATS:
+        supported = ", ".join(repr(value) for value in _SUPPORTED_PIXEL_FORMATS)
+        raise ValueError(f"Unsupported pixel_format {pixel_format!r}; expected one of: {supported}")
+    return pixel_format
+
+
 def decode_selected_frames(
-    video_paths: str | Path | Sequence[str | Path], frame_indices: Iterable[int]
+    video_paths: str | Path | Sequence[str | Path],
+    frame_indices: Iterable[int],
+    pixel_format: PixelFormat = "gray",
 ) -> Iterator[np.ndarray]:
-    """Stream-decode only selected global frame indices as grayscale arrays.
+    """Stream-decode selected global frame indices as gray or RGB arrays.
 
     Multiple video parts are treated as one concatenated stream.  Decoding stops
     immediately after the last selected frame instead of materialising a whole
     video in memory.
     """
 
+    pixel_format = _validate_pixel_format(pixel_format)
     paths = _video_paths(video_paths)
     indices = _selected_indices(frame_indices)
     if not indices:
@@ -709,15 +724,21 @@ def decode_selected_frames(
                 raise OrbbecDataError(f"Video '{path}' contains no video stream")
             for frame in container.decode(video_streams[0]):
                 if global_index == indices[target_position]:
-                    image = np.asarray(frame.to_ndarray(format="gray"))
-                    if image.ndim == 3 and image.shape[0] == 1:
-                        image = image[0]
-                    if image.ndim == 3 and image.shape[-1] == 1:
-                        image = image[..., 0]
-                    if image.ndim != 2:
+                    image = np.asarray(frame.to_ndarray(format=pixel_format))
+                    if pixel_format == "gray":
+                        if image.ndim == 3 and image.shape[0] == 1:
+                            image = image[0]
+                        if image.ndim == 3 and image.shape[-1] == 1:
+                            image = image[..., 0]
+                        expected_shape = image.ndim == 2
+                        shape_description = "grayscale HxW"
+                    else:
+                        expected_shape = image.ndim == 3 and image.shape[-1] == 3
+                        shape_description = "RGB HxWx3"
+                    if not expected_shape:
                         raise OrbbecDataError(
                             f"Decoded frame {global_index} from '{path}' has unexpected "
-                            f"grayscale shape {image.shape}"
+                            f"{pixel_format} shape {image.shape}; expected {shape_description}"
                         )
                     if image.dtype != np.uint8:
                         image = image.astype(np.uint8, copy=False)
@@ -748,15 +769,21 @@ def iter_stereo_frames(
     left_video_paths: str | Path | Sequence[str | Path],
     right_video_paths: str | Path | Sequence[str | Path],
     pairs: Sequence[TimestampPair],
+    pixel_format: PixelFormat = "gray",
 ) -> Iterator[StereoFrame]:
     """Decode synchronized left/right frames in one forward pass per stream."""
 
+    pixel_format = _validate_pixel_format(pixel_format)
     pair_items = tuple(pairs)
     left_decoder = decode_selected_frames(
-        left_video_paths, (pair.left_index for pair in pair_items)
+        left_video_paths,
+        (pair.left_index for pair in pair_items),
+        pixel_format=pixel_format,
     )
     right_decoder = decode_selected_frames(
-        right_video_paths, (pair.right_index for pair in pair_items)
+        right_video_paths,
+        (pair.right_index for pair in pair_items),
+        pixel_format=pixel_format,
     )
     try:
         for pair in pair_items:
@@ -836,10 +863,13 @@ class OrbbecSession:
         return self.camera_models.right
 
     def iter_stereo_frames(
-        self, pair_indices: Iterable[int] | None = None
+        self,
+        pair_indices: Iterable[int] | None = None,
+        pixel_format: PixelFormat = "gray",
     ) -> Iterator[StereoFrame]:
-        """Stream all pairs, or an increasing subset of pair-list indices."""
+        """Stream all pairs, or an increasing subset, as gray or RGB arrays."""
 
+        pixel_format = _validate_pixel_format(pixel_format)
         if pair_indices is None:
             selected_pairs = self.pairs
         else:
@@ -854,6 +884,7 @@ class OrbbecSession:
             self.files.left_videos,
             self.files.right_videos,
             selected_pairs,
+            pixel_format=pixel_format,
         )
 
     # Concise alias for interactive callers.
@@ -865,6 +896,7 @@ __all__ = [
     "OrbbecDataError",
     "OrbbecSession",
     "OrbbecSessionFiles",
+    "PixelFormat",
     "SessionFiles",
     "StereoCameraModels",
     "StereoFrame",
